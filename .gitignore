@@ -172,3 +172,6 @@ worker/dist/
 worker/src/assets.generated.js
 src-tauri/bin/
 src-tauri/Cargo.lock
+
+# invite codes (secrets, keep local)
+worker/user-codes.local.json

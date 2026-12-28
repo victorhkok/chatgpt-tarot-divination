@@ -49,3 +49,16 @@ cd .. && python3 worker/scripts/gen-prompts.py && node worker/scripts/build.mjs
 # （metadata 带 keep_bindings 保留机密），
 # 再给 tarot.victorhkok.cn/* 加 Worker 路由 + 代理 AAAA 占位记录（100::）
 ```
+
+## 邀请码生成与写入
+
+```bash
+node worker/scripts/gen-user-codes.mjs                # 首次初始化清单并打印 JSON
+node worker/scripts/gen-user-codes.mjs --add 内测11:30 # 加人（名称:每日上限）
+node worker/scripts/gen-user-codes.mjs --remove 内测03 # 删人
+node worker/scripts/gen-user-codes.mjs --list          # 查看清单
+node worker/scripts/gen-user-codes.mjs --write         # 写入 Cloudflare 机密 USER_CODES
+```
+
+清单存 `worker/user-codes.local.json`（已 gitignore，另存一份 Bitwarden）。
+`--write` 需要 wrangler 已登录，或环境变量 `CLOUDFLARE_API_TOKEN` + `CLOUDFLARE_ACCOUNT_ID`。
