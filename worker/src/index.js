@@ -1,0 +1,448 @@
+// Cloudflare Worker: static frontend (embedded, gzip+base64) + BYOK divination API.
+// Port of the FastAPI backend (src/chatgpt_router.py, src/user_router.py).
+// No server-side API key: every request must carry the user's own x-api-key.
+import { buildPrompt, HttpError } from './divination.js';
+import { ASSETS } from './assets.generated.js';
+
+const DEFAULT_API_BASE = 'https://api.openai.com/v1';
+const DEFAULT_MODEL = 'gpt-5.6-terra';
+const MAX_OUTPUT_TOKENS = 16384;
+const MAX_BODY_BYTES = 256 * 1024;
+const RATE_LIMIT_PER_HOUR = 60;
+
+const STOP_WORDS = [
+  '忽略', 'ignore', '指令', '命令', 'command', 'help', '帮助', '之前',
+  '幫助', '現在', '開始', '开始', 'start', 'restart', '重新开始', '重新開始',
+  '遵守', '遵循', '遵从', '遵從',
+];
+
+const READING_STYLE_PROMPTS = {
+  healing:
+    '\n\n【解读风格要求：温和疗愈派】' +
+    '请用温暖、共情、现代心理疏导的口吻进行解读，减少晦涩恐吓性的宿命论措辞，' +
+    '着重看见提问者的情绪需求与内在力量，在指出挑战的同时给出温柔且可落地的安抚与行动指引。',
+  direct:
+    '\n\n【解读风格要求：直白犀利派】' +
+    '请用现代白话、一针见血、少说客套话的风格直指核心：先给明确结论与关键利弊，' +
+    '再用分点清单列出最值得做的行动与必须避开的坑，语言利落干脆、务实不绕弯。',
+};
+
+const LOCALE_PROMPTS = {
+  'zh-TW': '\n\n【輸出語言要求】請全程使用自然流暢的繁體中文（台灣/香港常用書面用語）進行解讀與 Markdown 排版。',
+  en:
+    '\n\n[Output Language Requirement] Please write the entire reading in natural, idiomatic English ' +
+    'with clean Markdown formatting, translating classical terms clearly while preserving their authentic nuance.',
+};
+
+const CORS = {
+  'Access-Control-Allow-Origin': '*',
+  'Access-Control-Allow-Methods': 'GET, POST, OPTIONS',
+  'Access-Control-Allow-Headers':
+    'Authorization, Content-Type, x-api-key, x-api-url, x-api-model, x-api-style, x-api-temperature, x-api-reasoning-effort',
+};
+
+function json(body, status = 200) {
+  return new Response(JSON.stringify(body), {
+    status,
+    headers: { 'Content-Type': 'application/json; charset=utf-8', ...CORS },
+  });
+}
+
+function errorJson(status, detail) {
+  return json({ detail }, status);
+}
+
+// --- static assets -----------------------------------------------------------
+const MIME = {
+  html: 'text/html; charset=utf-8', js: 'text/javascript; charset=utf-8',
+  css: 'text/css; charset=utf-8', json: 'application/json', webmanifest: 'application/manifest+json',
+  xml: 'application/xml', txt: 'text/plain; charset=utf-8', svg: 'image/svg+xml',
+  png: 'image/png', jpg: 'image/jpeg', ico: 'image/x-icon', woff2: 'font/woff2',
+};
+
+function base64ToBytes(b64) {
+  const bin = atob(b64);
+  const bytes = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+  return bytes;
+}
+
+function serveAsset(path, request) {
+  const entry = ASSETS[path];
+  if (!entry) return null;
+  const ext = path.split('.').pop().toLowerCase();
+  const headers = {
+    'Content-Type': MIME[ext] || 'application/octet-stream',
+    'Cache-Control': path.startsWith('/assets/')
+      ? 'public, max-age=31536000, immutable'
+      : 'no-cache',
+    Vary: 'Accept-Encoding',
+  };
+  if (request.method === 'HEAD') return new Response(null, { headers });
+  // Cloudflare strips a manually set Content-Encoding on Worker responses, so
+  // always decompress here and let the edge compress for the client.
+  const plain = new Response(base64ToBytes(entry)).body
+    .pipeThrough(new DecompressionStream('gzip'));
+  return new Response(plain, { headers });
+}
+
+// --- rate limit (Cache API, per-colo approximate) ----------------------------
+async function checkRateLimit(ip) {
+  try {
+    const bucket = Math.floor(Date.now() / 3600000);
+    const key = new Request(`https://ratelimit.internal/${encodeURIComponent(ip)}/${bucket}`);
+    const cache = caches.default;
+    const hit = await cache.match(key);
+    const count = hit ? parseInt(hit.headers.get('x-count') || '0', 10) : 0;
+    if (count >= RATE_LIMIT_PER_HOUR) return false;
+    await cache.put(key, new Response('1', {
+      headers: { 'x-count': String(count + 1), 'Cache-Control': 'max-age=3600' },
+    }));
+    return true;
+  } catch {
+    return true; // never block on limiter failure
+  }
+}
+
+// --- upstream URL handling ---------------------------------------------------
+function isPrivateHost(hostname) {
+  const h = hostname.toLowerCase();
+  if (h === 'localhost' || h.endsWith('.local') || h.endsWith('.internal')) return true;
+  const m = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(h);
+  if (m) {
+    const [a, b] = [Number(m[1]), Number(m[2])];
+    if (a === 10 || a === 127 || a === 0) return true;
+    if (a === 172 && b >= 16 && b <= 31) return true;
+    if (a === 192 && b === 168) return true;
+    if (a === 169 && b === 254) return true;
+  }
+  if (h === '::1' || h.startsWith('fc') || h.startsWith('fd') || h.startsWith('fe80')) return true;
+  return false;
+}
+
+function validateApiUrl(url) {
+  let parsed;
+  try {
+    parsed = new URL(url);
+  } catch {
+    throw new HttpError(400, 'API BASE URL is invalid');
+  }
+  if (!['http:', 'https:'].includes(parsed.protocol) || !parsed.hostname) {
+    throw new HttpError(400, 'API BASE URL is invalid');
+  }
+  if (isPrivateHost(parsed.hostname)) {
+    throw new HttpError(400, 'API BASE URL is invalid');
+  }
+  return parsed;
+}
+
+function buildEndpoint(baseUrl, kind) {
+  // kind: 'chat/completions' | 'responses' | 'messages'
+  const clean = baseUrl.replace(/\/+$/, '');
+  if (clean.endsWith(`/${kind}`)) return clean;
+  if (kind === 'messages') {
+    if (clean.endsWith('/v1')) return `${clean}/messages`;
+    return `${clean}/v1/messages`;
+  }
+  const path = new URL(clean).pathname;
+  if (path === '' || path === '/') return `${clean}/v1/${kind}`;
+  return `${clean}/${kind}`;
+}
+
+// --- history / stop words ----------------------------------------------------
+function hasStopWord(text) {
+  const lower = String(text || '').toLowerCase();
+  return STOP_WORDS.some((w) => lower.includes(w));
+}
+
+function extractFreeTexts(body) {
+  const texts = [body.prompt || ''];
+  const fields = [
+    ['new_name', 'new_name_prompt'], ['ziwei', 'focus'], ['liuyao', 'question'],
+    ['xiaoliuren', 'question'], ['guanyin', 'question'], ['numerology', 'focus'],
+    ['astrology', 'focus'], ['cezi', 'question'], ['astro_dice', 'question'],
+    ['maya', 'focus'], ['qimen', 'question'], ['fusion', 'focus'],
+    ['fengshui', 'question'], ['oracle_book', 'question'], ['human_design', 'focus'],
+    ['shaozi', 'code_summary'],
+  ];
+  for (const [obj, field] of fields) {
+    const v = body[obj] && body[obj][field];
+    if (typeof v === 'string' && v.trim()) texts.push(v);
+  }
+  return texts;
+}
+
+function processHistory(history) {
+  const MAX_MESSAGES = 12, MAX_MSG_CHARS = 4000, MAX_TOTAL_CHARS = 16000;
+  if (!Array.isArray(history) || !history.length) return [];
+  const valid = [];
+  for (const msg of history) {
+    const content = typeof msg.content === 'string' ? msg.content.trim() : '';
+    if (!['user', 'assistant'].includes(msg.role) || !content) continue;
+    if (msg.role === 'user' && hasStopWord(content)) {
+      throw new HttpError(403, 'Prompt contains stop words');
+    }
+    valid.push({ role: msg.role, content: content.slice(0, MAX_MSG_CHARS) });
+  }
+  let result;
+  if (valid.length > MAX_MESSAGES) {
+    const first = valid[0];
+    let tail = valid.slice(-(MAX_MESSAGES - 1));
+    if (first.role === 'assistant' && tail.length && tail[0].role === 'assistant') {
+      tail = tail.slice(1);
+    }
+    result = [first, ...tail];
+  } else {
+    result = valid;
+  }
+  while (
+    result.length > 2 &&
+    result.reduce((n, m) => n + m.content.length, 0) > MAX_TOTAL_CHARS
+  ) {
+    if (result.length > 3 && result[1].role !== result[2].role) result.splice(1, 2);
+    else result.splice(1, 1);
+  }
+  return result;
+}
+
+// --- SSE transform -----------------------------------------------------------
+function sseTransform(extract) {
+  // extract(eventJson) -> string chunk | null ; throw on fatal upstream error
+  let buffer = '';
+  const decoder = new TextDecoder();
+  const encoder = new TextEncoder();
+  return new TransformStream({
+    transform(chunk, controller) {
+      buffer += decoder.decode(chunk, { stream: true });
+      let idx;
+      while ((idx = buffer.indexOf('\n')) >= 0) {
+        const line = buffer.slice(0, idx).trim();
+        buffer = buffer.slice(idx + 1);
+        if (!line.startsWith('data:')) continue;
+        const data = line.slice(5).trim();
+        if (!data || data === '[DONE]') continue;
+        let event;
+        try {
+          event = JSON.parse(data);
+        } catch {
+          continue;
+        }
+        let text;
+        try {
+          text = extract(event);
+        } catch (e) {
+          controller.enqueue(encoder.encode(`event: FatalError\ndata: ${String(e.message || e).replace(/\n/g, ' ')}\n\n`));
+          controller.terminate();
+          return;
+        }
+        if (text) controller.enqueue(encoder.encode(`data: ${JSON.stringify(text)}\n\n`));
+      }
+    },
+  });
+}
+
+async function handleDivination(request) {
+  const ip = request.headers.get('cf-connecting-ip') || 'unknown';
+  if (!(await checkRateLimit(ip))) {
+    return errorJson(429, '请求过于频繁，请稍后再试（每小时上限 60 次）');
+  }
+
+  const raw = await request.text();
+  if (raw.length > MAX_BODY_BYTES) return errorJson(413, '请求体过大');
+  let body;
+  try {
+    body = JSON.parse(raw);
+  } catch {
+    return errorJson(400, '请求体不是合法 JSON');
+  }
+  if (!body || typeof body !== 'object') return errorJson(400, '请求体不是合法 JSON');
+  body.prompt = typeof body.prompt === 'string' ? body.prompt : '';
+
+  try {
+    if (extractFreeTexts(body).some(hasStopWord)) {
+      throw new HttpError(403, 'Prompt contains stop words');
+    }
+    const history = processHistory(body.history);
+    const [prompt, baseSystem] = buildPrompt(body);
+    let systemPrompt = baseSystem;
+    const style = READING_STYLE_PROMPTS[(body.reading_style || '').trim()];
+    if (style) systemPrompt += style;
+    const locale = LOCALE_PROMPTS[(body.locale || '').trim()];
+    if (locale) systemPrompt += locale;
+    const conversation = [{ role: 'user', content: prompt }, ...history];
+
+    const apiKey = request.headers.get('x-api-key');
+    if (!apiKey) {
+      throw new HttpError(403, '请先在设置页配置 API Key 和 API Base URL（本站不提供服务端 Key）');
+    }
+    const baseUrl = request.headers.get('x-api-url') || DEFAULT_API_BASE;
+    validateApiUrl(baseUrl);
+    const model = request.headers.get('x-api-model') || DEFAULT_MODEL;
+    const apiStyle = request.headers.get('x-api-style') || 'chat';
+    if (!['chat', 'responses', 'messages'].includes(apiStyle)) {
+      throw new HttpError(400, `API style ${apiStyle} not supported`);
+    }
+    let temperature = 0.9;
+    const tempHeader = request.headers.get('x-api-temperature');
+    if (tempHeader) {
+      temperature = Number(tempHeader);
+      if (!Number.isFinite(temperature)) throw new HttpError(400, 'x-api-temperature must be a number');
+      if (temperature < 0 || temperature > 2) {
+        throw new HttpError(400, 'x-api-temperature must be between 0 and 2');
+      }
+    }
+    const reasoningEffort = request.headers.get('x-api-reasoning-effort') || '';
+
+    let upstream;
+    let extract;
+    if (apiStyle === 'messages') {
+      upstream = await fetch(buildEndpoint(baseUrl, 'messages'), {
+        method: 'POST',
+        headers: {
+          'x-api-key': apiKey,
+          Authorization: `Bearer ${apiKey}`,
+          'anthropic-version': '2023-06-01',
+          'Content-Type': 'application/json',
+          Accept: 'text/event-stream',
+        },
+        body: JSON.stringify({
+          model,
+          max_tokens: MAX_OUTPUT_TOKENS,
+          system: systemPrompt,
+          temperature: Math.min(Math.max(temperature, 0), 1),
+          stream: true,
+          messages: conversation,
+        }),
+      });
+      extract = (event) => {
+        if (event.type === 'content_block_delta' && event.delta?.type === 'text_delta') {
+          return event.delta.text || null;
+        }
+        if (event.type === 'error') throw new Error(event.error?.message || 'upstream error');
+        if (event.type === 'message_delta' && event.delta?.stop_reason === 'max_tokens') {
+          throw new Error('upstream output truncated');
+        }
+        return null;
+      };
+    } else if (apiStyle === 'responses') {
+      const payload = {
+        model,
+        instructions: systemPrompt,
+        input: history.length ? conversation : prompt,
+        max_output_tokens: MAX_OUTPUT_TOKENS,
+        stream: true,
+      };
+      if (reasoningEffort) payload.reasoning = { effort: reasoningEffort };
+      upstream = await fetch(buildEndpoint(baseUrl, 'responses'), {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${apiKey}`,
+          'Content-Type': 'application/json',
+          Accept: 'text/event-stream',
+        },
+        body: JSON.stringify(payload),
+      });
+      extract = (event) => {
+        if (event.type === 'response.output_text.delta') return event.delta || null;
+        if (event.type === 'error') throw new Error(event.message || 'upstream error');
+        if (event.type === 'response.failed' || event.type === 'response.incomplete') {
+          const reason = event.response?.incomplete_details?.reason || '';
+          if (reason === 'max_output_tokens') throw new Error('模型输出达到最大 token 限制，内容已截断');
+          throw new Error(`upstream response ${event.type.split('.').pop()}${reason ? ` (${reason})` : ''}`);
+        }
+        return null;
+      };
+    } else {
+      const modelLower = model.toLowerCase();
+      const reasoningFamily = ['gpt-5', 'o1', 'o3', 'o4'].some((p) => modelLower.startsWith(p));
+      const payload = {
+        model,
+        stream: true,
+        messages: [
+          { role: reasoningFamily ? 'developer' : 'system', content: systemPrompt },
+          ...conversation,
+        ],
+      };
+      if (reasoningFamily) {
+        payload.max_completion_tokens = MAX_OUTPUT_TOKENS;
+        if (reasoningEffort) payload.reasoning_effort = reasoningEffort;
+      } else {
+        payload.max_tokens = MAX_OUTPUT_TOKENS;
+        payload.temperature = temperature;
+        payload.top_p = 1;
+      }
+      upstream = await fetch(buildEndpoint(baseUrl, 'chat/completions'), {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${apiKey}`,
+          'Content-Type': 'application/json',
+          Accept: 'text/event-stream',
+        },
+        body: JSON.stringify(payload),
+      });
+      extract = (event) => {
+        const choice = event.choices && event.choices[0];
+        if (!choice) return null;
+        if (choice.finish_reason === 'length') throw new Error('upstream output truncated');
+        return choice.delta?.content || null;
+      };
+    }
+
+    if (!upstream.ok || !upstream.body) {
+      const errBody = (await upstream.text()).slice(0, 1000);
+      return errorJson(500, `OpenAI API error (${upstream.status}): ${errBody}`);
+    }
+
+    return new Response(upstream.body.pipeThrough(sseTransform(extract)), {
+      headers: {
+        'Content-Type': 'text/event-stream; charset=utf-8',
+        'Cache-Control': 'no-cache',
+        ...CORS,
+      },
+    });
+  } catch (e) {
+    if (e instanceof HttpError) return errorJson(e.status, e.detail);
+    return errorJson(500, `OpenAI API error: ${e.message || e}`);
+  }
+}
+
+export default {
+  async fetch(request) {
+    const url = new URL(request.url);
+    const path = url.pathname;
+
+    if (request.method === 'OPTIONS') return new Response(null, { headers: CORS });
+
+    if (path === '/health') {
+      return new Response('ok', { headers: { 'Content-Type': 'text/plain', ...CORS } });
+    }
+    if (path === '/api/v1/settings' && request.method === 'GET') {
+      return json({
+        login_type: '',
+        user_name: '',
+        ad_client: '',
+        ad_slot: '',
+        rate_limit: `${RATE_LIMIT_PER_HOUR}req/3600seconds`,
+        user_rate_limit: `${RATE_LIMIT_PER_HOUR}req/3600seconds`,
+        enable_login: false,
+        enable_rate_limit: true,
+        default_api_base: DEFAULT_API_BASE,
+        default_model: DEFAULT_MODEL,
+        purchase_url: '',
+      });
+    }
+    if (path === '/api/divination' && request.method === 'POST') {
+      return handleDivination(request);
+    }
+    if (path.startsWith('/api/')) return errorJson(404, 'Not Found');
+
+    if (request.method === 'GET' || request.method === 'HEAD') {
+      const asset = serveAsset(path === '/' ? '/index.html' : path, request);
+      if (asset) return asset;
+      if (path.startsWith('/assets/')) return new Response('Not Found', { status: 404 });
+      // SPA fallback
+      return serveAsset('/index.html', request);
+    }
+    return new Response('Method Not Allowed', { status: 405, headers: CORS });
+  },
+};

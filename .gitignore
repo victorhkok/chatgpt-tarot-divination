@@ -168,6 +168,7 @@ dmypy.json
 cython_debug/
 .vercel
 .zeabur/
-worker/
+worker/dist/
+worker/src/assets.generated.js
 src-tauri/bin/
 src-tauri/Cargo.lock
