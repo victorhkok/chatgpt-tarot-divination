@@ -188,7 +188,7 @@
   }
 
   html {
-    font-family: 'Noto Sans SC', -apple-system, BlinkMacSystemFont, 'PingFang SC', 'Hiragino Sans GB', sans-serif;
+    font-family: -apple-system, BlinkMacSystemFont, 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', 'Noto Sans SC', sans-serif;
     -webkit-font-smoothing: antialiased;
     -moz-osx-font-smoothing: grayscale;
     text-rendering: optimizeLegibility;
@@ -211,14 +211,14 @@
   h2,
   h3,
   .font-serif-display {
-    font-family: 'Noto Serif SC', 'Source Han Serif SC', 'Songti SC', 'STSong', 'Kaiti SC', Georgia, serif;
+    font-family: 'Songti SC', 'STSong', 'SimSun', 'Source Han Serif SC', 'Noto Serif SC', 'Kaiti SC', Georgia, serif;
     text-wrap: balance;
   }
 
   code,
   pre,
   .font-mono-data {
-    font-family: 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+    font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, 'JetBrains Mono', monospace;
     font-variant-numeric: tabular-nums;
   }
 }
@@ -267,7 +267,7 @@ dialog.divination-dialog::backdrop {
 
 /* 典籍流式 Markdown 排版（移动端紧凑易读，桌面端舒展） */
 .divination-prose {
-  font-family: 'Noto Serif SC', 'Noto Sans SC', Georgia, serif;
+  font-family: 'Songti SC', 'STSong', 'SimSun', 'Source Han Serif SC', 'Noto Serif SC', 'Kaiti SC', Georgia, serif;
   line-height: 1.75;
   color: hsl(var(--foreground) / 0.92);
   font-size: 0.875rem;
@@ -278,7 +278,7 @@ dialog.divination-dialog::backdrop {
 .divination-prose h2,
 .divination-prose h3,
 .divination-prose h4 {
-  font-family: 'Noto Serif SC', Georgia, serif;
+  font-family: 'Songti SC', 'STSong', 'SimSun', 'Source Han Serif SC', 'Noto Serif SC', 'Kaiti SC', Georgia, serif;
   color: hsl(var(--foreground));
   font-weight: 600;
   letter-spacing: -0.015em;
@@ -388,7 +388,7 @@ dialog.divination-dialog::backdrop {
 }
 
 .divination-prose code {
-  font-family: 'JetBrains Mono', ui-monospace, monospace;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, 'JetBrains Mono', monospace;
   font-size: 0.85em;
   padding: 0.14em 0.42em;
   border-radius: 0.35rem;

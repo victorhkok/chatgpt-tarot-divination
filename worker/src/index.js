@@ -74,15 +74,25 @@ function base64ToBytes(b64) {
   return bytes;
 }
 
+function assetCacheControl(path) {
+  // /assets/* filenames are content-hashed by Vite: cache forever.
+  if (path.startsWith('/assets/')) return 'public, max-age=31536000, immutable';
+  // HTML: browsers revalidate, edge serves briefly + SWR so repeat visits
+  // skip the Worker decompressing the embedded asset. Short s-maxage bounds
+  // how long stale HTML (pointing at old hashed assets) can survive a deploy.
+  if (path.endsWith('.html')) {
+    return 'public, max-age=0, must-revalidate, s-maxage=60, stale-while-revalidate=300';
+  }
+  return 'public, max-age=86400, s-maxage=86400, stale-while-revalidate=86400';
+}
+
 function serveAsset(path, request) {
   const entry = ASSETS[path];
   if (!entry) return null;
   const ext = path.split('.').pop().toLowerCase();
   const headers = {
     'Content-Type': MIME[ext] || 'application/octet-stream',
-    'Cache-Control': path.startsWith('/assets/')
-      ? 'public, max-age=31536000, immutable'
-      : 'no-cache',
+    'Cache-Control': assetCacheControl(path),
     Vary: 'Accept-Encoding',
   };
   if (request.method === 'HEAD') return new Response(null, { headers });
@@ -91,6 +101,31 @@ function serveAsset(path, request) {
   const plain = new Response(base64ToBytes(entry)).body
     .pipeThrough(new DecompressionStream('gzip'));
   return new Response(plain, { headers });
+}
+
+// Edge-cache static assets in caches.default (per-colo). First hit in a colo
+// decompresses the embedded gzip asset; repeats are served from cache.
+// API paths never reach here. X-Cache marks HIT/MISS for verification.
+async function serveAssetCached(path, request, ctx) {
+  if (request.method !== 'GET' || !ASSETS[path]) return serveAsset(path, request);
+  const cache = caches.default;
+  // Key by asset path so every SPA route shares the cached /index.html.
+  const cacheKey = new Request(new URL(path, request.url).toString());
+  const bypass = /no-cache|no-store/.test(request.headers.get('Cache-Control') || '');
+  if (!bypass) {
+    const hit = await cache.match(cacheKey);
+    if (hit) {
+      const res = new Response(hit.body, hit);
+      res.headers.set('X-Cache', 'HIT');
+      return res;
+    }
+  }
+  const res = serveAsset(path, request);
+  if (res && res.status === 200) {
+    res.headers.set('X-Cache', 'MISS');
+    ctx.waitUntil(cache.put(cacheKey, res.clone()).catch(() => {}));
+  }
+  return res;
 }
 
 // --- rate limit (Cache API, per-colo approximate) ----------------------------
@@ -477,7 +512,7 @@ async function handleDivination(request, env) {
 }
 
 export default {
-  async fetch(request, env) {
+  async fetch(request, env, ctx) {
     const url = new URL(request.url);
     const path = url.pathname;
 
@@ -509,11 +544,11 @@ export default {
     if (path.startsWith('/api/')) return errorJson(404, 'Not Found');
 
     if (request.method === 'GET' || request.method === 'HEAD') {
-      const asset = serveAsset(path === '/' ? '/index.html' : path, request);
-      if (asset) return asset;
+      const assetPath = path === '/' ? '/index.html' : path;
+      if (ASSETS[assetPath]) return serveAssetCached(assetPath, request, ctx);
       if (path.startsWith('/assets/')) return new Response('Not Found', { status: 404 });
       // SPA fallback
-      return serveAsset('/index.html', request);
+      return serveAssetCached('/index.html', request, ctx);
     }
     return new Response('Method Not Allowed', { status: 405, headers: CORS });
   },

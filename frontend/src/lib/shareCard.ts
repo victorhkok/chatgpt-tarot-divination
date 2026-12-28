@@ -233,8 +233,8 @@ export async function generateShareCardDataUrl({
   }
 
   const palette = resolvePalette(themePreset, dark)
-  const serif = '"Noto Serif SC", "Source Han Serif SC", "Songti SC", "STSong", Georgia, serif'
-  const sans = '"Noto Sans SC", -apple-system, BlinkMacSystemFont, "PingFang SC", sans-serif'
+  const serif = '"Songti SC", "STSong", "SimSun", "Source Han Serif SC", "Noto Serif SC", Georgia, serif'
+  const sans = '-apple-system, BlinkMacSystemFont, "PingFang SC", "Microsoft YaHei", "Noto Sans SC", sans-serif'
 
   if (layout === 'poster') {
     return generatePosterDataUrl({
