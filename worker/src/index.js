@@ -1,15 +1,24 @@
 // Cloudflare Worker: static frontend (embedded, gzip+base64) + divination API.
 // Port of the FastAPI backend (src/chatgpt_router.py, src/user_router.py).
-// Two modes: BYOK (request carries x-api-key, no invite code needed) or
-// server-preset DeepSeek key (env.API_KEY secret, gated by a per-user invite
-// code sent in the x-site-password header and validated against the
-// env.USER_CODES secret: JSON {"<code>": {"name": "...", "dailyLimit": 30}}).
+// Three modes: BYOK (request carries x-api-key, no invite code needed),
+// server-preset DeepSeek key with a per-user invite code (env.API_KEY
+// secret, code sent in the x-site-password header and validated against the
+// env.USER_CODES secret: JSON {"<code>": {"name": "...", "dailyLimit": 30}}),
+// or guest free mode (neither code nor key: 3/day per IP, 300/day site-wide,
+// see guest.js). A wrong invite code is still 401, never downgraded to guest.
 // Optional env overrides: API_BASE, API_MODEL, API_STYLE.
 import { buildPrompt, HttpError } from './divination.js';
 import { ASSETS } from './assets.generated.js';
+import {
+  GUEST_DAILY_LIMIT,
+  GUEST_GLOBAL_LIMIT,
+  GUEST_LIMIT_MESSAGE,
+  guestAllowed,
+  guestCounterKeys,
+} from './guest.js';
 
 const DEFAULT_API_BASE = 'https://api.deepseek.com';
-const DEFAULT_MODEL = 'deepseek-v4-flash';
+const DEFAULT_MODEL = 'deepseek-flash';
 const DEFAULT_API_STYLE = 'chat';
 const MAX_OUTPUT_TOKENS = 16384;
 const MAX_BODY_BYTES = 256 * 1024;
@@ -129,16 +138,24 @@ async function serveAssetCached(path, request, ctx) {
 }
 
 // --- rate limit (Cache API, per-colo approximate) ----------------------------
+async function readCount(cacheKey) {
+  const key = new Request(`https://ratelimit.internal/${cacheKey}`);
+  const hit = await caches.default.match(key);
+  return hit ? parseInt(hit.headers.get('x-count') || '0', 10) || 0 : 0;
+}
+
+async function incrementCount(cacheKey, ttlSeconds) {
+  const key = new Request(`https://ratelimit.internal/${cacheKey}`);
+  const count = await readCount(cacheKey);
+  await caches.default.put(key, new Response('1', {
+    headers: { 'x-count': String(count + 1), 'Cache-Control': `max-age=${ttlSeconds}` },
+  }));
+}
+
 async function checkLimit(cacheKey, limit, ttlSeconds) {
   try {
-    const key = new Request(`https://ratelimit.internal/${cacheKey}`);
-    const cache = caches.default;
-    const hit = await cache.match(key);
-    const count = hit ? parseInt(hit.headers.get('x-count') || '0', 10) : 0;
-    if (count >= limit) return false;
-    await cache.put(key, new Response('1', {
-      headers: { 'x-count': String(count + 1), 'Cache-Control': `max-age=${ttlSeconds}` },
-    }));
+    if ((await readCount(cacheKey)) >= limit) return false;
+    await incrementCount(cacheKey, ttlSeconds);
     return true;
   } catch {
     return true; // never block on limiter failure
@@ -355,13 +372,15 @@ async function handleDivination(request, env) {
       model = request.headers.get('x-api-model') || env.API_MODEL || DEFAULT_MODEL;
       apiStyle = request.headers.get('x-api-style') || DEFAULT_API_STYLE;
     } else {
-      // Server-preset key mode: per-user invite code gates the owner's quota
-      // and carries that user's daily limit. Codes are never logged; the
-      // counter key uses the code's SHA-256 digest only.
+      // Server-preset key mode. With an invite code it gates the owner's
+      // quota and carries that user's daily limit; with no code at all it is
+      // guest free mode (3/day per IP, 300/day site-wide). A wrong code is
+      // 401 and never downgraded to guest. Codes and IPs are never logged;
+      // counter keys use SHA-256 digests only.
       const inviteCode = (request.headers.get('x-site-password') || '').trim();
       const userCodes = parseUserCodes(env);
       const entry = inviteCode ? userCodes[inviteCode] : undefined;
-      if (entry === undefined) {
+      if (inviteCode && entry === undefined) {
         const withinGuard = await checkLimit(
           `invalid/${encodeURIComponent(ip)}/${hourBucket()}`, INVALID_CODE_LIMIT_PER_HOUR, 3600,
         );
@@ -371,10 +390,33 @@ async function handleDivination(request, env) {
       if (!env.API_KEY) {
         throw new HttpError(503, '服务端 API Key 未配置，请联系站长在 Cloudflare 后台添加机密 API_KEY');
       }
-      const dailyLimit = inviteDailyLimit(entry);
-      const codeHash = await sha256Hex(inviteCode);
-      if (!(await checkLimit(`user/${codeHash}/${shanghaiDate()}`, dailyLimit, 90000))) {
-        throw new HttpError(429, `今日次数已用完（每日上限 ${dailyLimit} 次），明天再来`);
+      if (entry !== undefined) {
+        const dailyLimit = inviteDailyLimit(entry);
+        const codeHash = await sha256Hex(inviteCode);
+        if (!(await checkLimit(`user/${codeHash}/${shanghaiDate()}`, dailyLimit, 90000))) {
+          throw new HttpError(429, `今日次数已用完（每日上限 ${dailyLimit} 次），明天再来`);
+        }
+      } else {
+        // Guest: check both caps before counting either, so hitting the
+        // site-wide cap does not burn the visitor's own daily allowance.
+        try {
+          const ipHash = await sha256Hex(ip);
+          const { ipKey, globalKey } = guestCounterKeys(ipHash, shanghaiDate());
+          const [ipCount, globalCount] = await Promise.all([
+            readCount(ipKey),
+            readCount(globalKey),
+          ]);
+          if (!guestAllowed(ipCount, globalCount)) {
+            throw new HttpError(429, GUEST_LIMIT_MESSAGE);
+          }
+          await Promise.all([
+            incrementCount(ipKey, 90000),
+            incrementCount(globalKey, 90000),
+          ]);
+        } catch (e) {
+          if (e instanceof HttpError) throw e;
+          // never block on limiter failure
+        }
       }
       apiKey = env.API_KEY;
       baseUrl = env.API_BASE || DEFAULT_API_BASE;
@@ -532,7 +574,9 @@ export default {
         enable_login: false,
         enable_rate_limit: true,
         server_api_enabled: Boolean(env.API_KEY),
-        require_invite_code: true,
+        require_invite_code: false,
+        guest_daily_limit: GUEST_DAILY_LIMIT,
+        guest_global_limit: GUEST_GLOBAL_LIMIT,
         default_api_base: env.API_BASE || DEFAULT_API_BASE,
         default_model: env.API_MODEL || DEFAULT_MODEL,
         purchase_url: '',

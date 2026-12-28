@@ -68,7 +68,7 @@ export default function SettingsPage() {
   return (
     <DivinationCardHeader
       title="API 设置"
-      description="填自己的 Key 直接用；不填则用服务端预置 DeepSeek（需内测邀请码）"
+      description="游客每天免费 3 次；填邀请码或自己的 Key 不受限"
       icon={SettingsIcon}
     >
       <div className="w-full max-w-3xl mx-auto">
@@ -84,7 +84,7 @@ export default function SettingsPage() {
               className="h-11"
             />
             <p className="text-xs md:text-sm text-muted-foreground">
-              不填自己的 API Key 时必填：凭邀请码使用服务端预置的 DeepSeek，每人一个码、按码计每日次数，不要外传。填了自己的 Key 可留空。邀请码只保存在本机浏览器。
+              不填邀请码也不填自己的 Key 时为游客模式，每天免费 3 次（全站每天共 300 次）。凭邀请码使用服务端预置的 DeepSeek，每人一个码、按码计每日次数，不要外传。填了自己的 Key 可留空。邀请码只保存在本机浏览器。
             </p>
           </div>
 
@@ -150,7 +150,7 @@ export default function SettingsPage() {
               onChange={(e) =>
                 setTempSettings({ ...tempSettings, model: e.target.value })
               }
-              placeholder="deepseek-v4-flash"
+              placeholder="deepseek-flash"
               className="h-11"
             />
           </div>

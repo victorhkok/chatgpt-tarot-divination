@@ -3,23 +3,27 @@
 单模块 Worker：内嵌 `frontend/dist` 静态资源（gzip+base64）+ 占卜 API，
 是 FastAPI 后端（`src/`）的 TypeScript/JS 移植，接口契约保持一致。
 
-两种调用模式：
+三种调用模式：
 
-- **服务端预置 DeepSeek（默认）**：请求不带 `x-api-key` 时走站长预置的
-  DeepSeek Key，必须带请求头 `x-site-password` 填内测邀请码，且该码存在于
-  机密 `USER_CODES` 中，否则 401「邀请码无效」；码对但机密 `API_KEY` 未配置
-  返回 503。按码计每日次数（`dailyLimit`，缺省 30/天，北京时间零点重置），
-  计数键只用邀请码的 SHA-256 摘要，不落明文。
-  默认 `API_BASE=https://api.deepseek.com`、`API_MODEL=deepseek-v4-flash`、
+- **服务端预置 DeepSeek（邀请码）**：请求不带 `x-api-key`、带请求头
+  `x-site-password` 填内测邀请码时走站长预置的 DeepSeek Key，该码须存在于
+  机密 `USER_CODES` 中，否则 401「邀请码无效」（错码不降级为游客）；
+  码对但机密 `API_KEY` 未配置返回 503。按码计每日次数（`dailyLimit`，
+  缺省 30/天，北京时间零点重置），计数键只用邀请码的 SHA-256 摘要，不落明文。
+  默认 `API_BASE=https://api.deepseek.com`、`API_MODEL=deepseek-flash`、
   `API_STYLE=chat`，均可被同名 env 变量覆盖（chat completions 最终拼为
   `https://api.deepseek.com/v1/chat/completions`，不会双 `/v1`）。
+- **游客免费**：既不带邀请码也不带 `x-api-key` 时走服务端预置 Key，
+  每 IP 每天 3 次、全站每天共 300 次（北京时间零点重置，计数键用 IP 的
+  SHA-256 摘要）；超任一上限返回 429 提示填邀请码或自己的 Key。
+  限额逻辑在 `src/guest.js`，单测 `node --test worker/test/guest.test.mjs`。
 - **BYOK**：请求带 `x-api-key`（用户自己的 Key）时按原逻辑走，不需要访问
   邀请码；`x-api-url`、`x-api-model`、`x-api-style`（chat|responses|messages）、
   `x-api-temperature`、`x-api-reasoning-effort` 均可自定义。限流 60 次/小时/IP。
 
 响应 SSE，`data:` 为 JSON 字符串增量，错误事件 `event: FatalError`。
 `GET /api/v1/settings` 返回前端启动配置（默认 DeepSeek 地址/模型、限流、
-`server_api_enabled`）；`GET /health` 返回 `ok`。
+`server_api_enabled`、`guest_daily_limit`、`guest_global_limit`）；`GET /health` 返回 `ok`。
 
 ## 机密配置（站长在 Cloudflare 后台填，勿写进仓库）
 

@@ -35,6 +35,8 @@ interface Settings {
   default_model?: string
   server_api_enabled?: boolean
   require_invite_code?: boolean
+  guest_daily_limit?: number
+  guest_global_limit?: number
   purchase_url?: string
 }
 
