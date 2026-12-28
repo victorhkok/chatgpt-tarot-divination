@@ -9,9 +9,13 @@
     "build:tauri": "tsc && vite build --mode tauri",
     "preview": "vite preview",
     "lint": "eslint . --report-unused-disable-directives --max-warnings 0",
-    "test": "vitest run"
+    "test": "vitest run",
+    "build:ios": "tsc && vite build --mode ios",
+    "cap:sync": "cap sync ios"
   },
   "dependencies": {
+    "@capacitor/core": "^9.2.1",
+    "@capacitor/ios": "^9.2.1",
     "@microsoft/fetch-event-source": "^2.0.1",
     "@radix-ui/react-dropdown-menu": "^2.3.1",
     "@radix-ui/react-label": "^2.1.21",
@@ -34,6 +38,7 @@
     "zustand": "^5.1.0"
   },
   "devDependencies": {
+    "@capacitor/cli": "^9.2.1",
     "@tailwindcss/postcss": "^4.3.5",
     "@tailwindcss/typography": "^0.5.20",
     "@types/markdown-it": "^14.2.0",
