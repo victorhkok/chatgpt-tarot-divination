@@ -1,9 +1,10 @@
 // Cloudflare Worker: static frontend (embedded, gzip+base64) + divination API.
 // Port of the FastAPI backend (src/chatgpt_router.py, src/user_router.py).
-// Two modes: BYOK (request carries x-api-key, no site password needed) or
-// server-preset DeepSeek key (env.API_KEY secret, gated by env.SITE_PASSWORD
-// via the x-site-password header). Optional env overrides: API_BASE,
-// API_MODEL, API_STYLE.
+// Two modes: BYOK (request carries x-api-key, no invite code needed) or
+// server-preset DeepSeek key (env.API_KEY secret, gated by a per-user invite
+// code sent in the x-site-password header and validated against the
+// env.USER_CODES secret: JSON {"<code>": {"name": "...", "dailyLimit": 30}}).
+// Optional env overrides: API_BASE, API_MODEL, API_STYLE.
 import { buildPrompt, HttpError } from './divination.js';
 import { ASSETS } from './assets.generated.js';
 
@@ -12,8 +13,9 @@ const DEFAULT_MODEL = 'deepseek-v4-flash';
 const DEFAULT_API_STYLE = 'chat';
 const MAX_OUTPUT_TOKENS = 16384;
 const MAX_BODY_BYTES = 256 * 1024;
-const RATE_LIMIT_PER_HOUR = 60; // BYOK mode
-const SERVER_RATE_LIMIT_PER_HOUR = 30; // server-preset key mode
+const RATE_LIMIT_PER_HOUR = 60; // BYOK mode, per IP
+const DEFAULT_DAILY_LIMIT = 30; // server-preset mode, per invite code
+const INVALID_CODE_LIMIT_PER_HOUR = 30; // brute-force guard, per IP
 
 const STOP_WORDS = [
   '忽略', 'ignore', '指令', '命令', 'command', 'help', '帮助', '之前',
@@ -92,21 +94,52 @@ function serveAsset(path, request) {
 }
 
 // --- rate limit (Cache API, per-colo approximate) ----------------------------
-async function checkRateLimit(ip, limit, scope) {
+async function checkLimit(cacheKey, limit, ttlSeconds) {
   try {
-    const bucket = Math.floor(Date.now() / 3600000);
-    const key = new Request(`https://ratelimit.internal/${scope}/${encodeURIComponent(ip)}/${bucket}`);
+    const key = new Request(`https://ratelimit.internal/${cacheKey}`);
     const cache = caches.default;
     const hit = await cache.match(key);
     const count = hit ? parseInt(hit.headers.get('x-count') || '0', 10) : 0;
     if (count >= limit) return false;
     await cache.put(key, new Response('1', {
-      headers: { 'x-count': String(count + 1), 'Cache-Control': 'max-age=3600' },
+      headers: { 'x-count': String(count + 1), 'Cache-Control': `max-age=${ttlSeconds}` },
     }));
     return true;
   } catch {
     return true; // never block on limiter failure
   }
+}
+
+function hourBucket() {
+  return Math.floor(Date.now() / 3600000);
+}
+
+function shanghaiDate() {
+  // Daily limits reset at midnight Asia/Shanghai (UTC+8, no DST).
+  return new Date(Date.now() + 8 * 3600000).toISOString().slice(0, 10);
+}
+
+async function sha256Hex(text) {
+  const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(text));
+  return [...new Uint8Array(digest)].map((b) => b.toString(16).padStart(2, '0')).join('');
+}
+
+// env.USER_CODES: JSON object mapping invite code -> {name, dailyLimit}.
+// A bare number value is treated as dailyLimit, a bare string as name.
+function parseUserCodes(env) {
+  if (!env.USER_CODES) return {};
+  try {
+    const parsed = JSON.parse(env.USER_CODES);
+    return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : {};
+  } catch {
+    return {};
+  }
+}
+
+function inviteDailyLimit(entry) {
+  const raw = typeof entry === 'number' ? entry : entry && entry.dailyLimit;
+  const limit = Number(raw);
+  return Number.isFinite(limit) && limit > 0 ? Math.floor(limit) : DEFAULT_DAILY_LIMIT;
 }
 
 // --- upstream URL handling ---------------------------------------------------
@@ -246,21 +279,11 @@ function sseTransform(extract) {
   });
 }
 
-function timingSafeEqual(a, b) {
-  const ea = new TextEncoder().encode(String(a || ''));
-  const eb = new TextEncoder().encode(String(b || ''));
-  let diff = ea.length ^ eb.length;
-  const len = Math.max(ea.length, eb.length);
-  for (let i = 0; i < len; i++) diff |= (ea[i] || 0) ^ (eb[i] || 0);
-  return diff === 0;
-}
-
 async function handleDivination(request, env) {
   const ip = request.headers.get('cf-connecting-ip') || 'unknown';
   const byok = Boolean(request.headers.get('x-api-key'));
-  const rateLimit = byok ? RATE_LIMIT_PER_HOUR : SERVER_RATE_LIMIT_PER_HOUR;
-  if (!(await checkRateLimit(ip, rateLimit, byok ? 'byok' : 'server'))) {
-    return errorJson(429, `请求过于频繁，请稍后再试（每小时上限 ${rateLimit} 次）`);
+  if (byok && !(await checkLimit(`byok/${encodeURIComponent(ip)}/${hourBucket()}`, RATE_LIMIT_PER_HOUR, 3600))) {
+    return errorJson(429, `请求过于频繁，请稍后再试（每小时上限 ${RATE_LIMIT_PER_HOUR} 次）`);
   }
 
   const raw = await request.text();
@@ -297,13 +320,26 @@ async function handleDivination(request, env) {
       model = request.headers.get('x-api-model') || env.API_MODEL || DEFAULT_MODEL;
       apiStyle = request.headers.get('x-api-style') || DEFAULT_API_STYLE;
     } else {
-      // Server-preset key mode: site password gates the owner's quota.
-      const sitePassword = request.headers.get('x-site-password') || '';
-      if (!env.SITE_PASSWORD || !timingSafeEqual(sitePassword, env.SITE_PASSWORD)) {
-        throw new HttpError(401, '请输入站点访问密码（设置页填写）');
+      // Server-preset key mode: per-user invite code gates the owner's quota
+      // and carries that user's daily limit. Codes are never logged; the
+      // counter key uses the code's SHA-256 digest only.
+      const inviteCode = (request.headers.get('x-site-password') || '').trim();
+      const userCodes = parseUserCodes(env);
+      const entry = inviteCode ? userCodes[inviteCode] : undefined;
+      if (entry === undefined) {
+        const withinGuard = await checkLimit(
+          `invalid/${encodeURIComponent(ip)}/${hourBucket()}`, INVALID_CODE_LIMIT_PER_HOUR, 3600,
+        );
+        if (!withinGuard) throw new HttpError(429, '尝试次数过多，请稍后再试');
+        throw new HttpError(401, '邀请码无效（请在设置页填写内测邀请码）');
       }
       if (!env.API_KEY) {
         throw new HttpError(503, '服务端 API Key 未配置，请联系站长在 Cloudflare 后台添加机密 API_KEY');
+      }
+      const dailyLimit = inviteDailyLimit(entry);
+      const codeHash = await sha256Hex(inviteCode);
+      if (!(await checkLimit(`user/${codeHash}/${shanghaiDate()}`, dailyLimit, 90000))) {
+        throw new HttpError(429, `今日次数已用完（每日上限 ${dailyLimit} 次），明天再来`);
       }
       apiKey = env.API_KEY;
       baseUrl = env.API_BASE || DEFAULT_API_BASE;
@@ -456,12 +492,12 @@ export default {
         user_name: '',
         ad_client: '',
         ad_slot: '',
-        rate_limit: `${SERVER_RATE_LIMIT_PER_HOUR}req/3600seconds`,
+        rate_limit: `${DEFAULT_DAILY_LIMIT}req/86400seconds`,
         user_rate_limit: `${RATE_LIMIT_PER_HOUR}req/3600seconds`,
         enable_login: false,
         enable_rate_limit: true,
         server_api_enabled: Boolean(env.API_KEY),
-        site_password_required: true,
+        require_invite_code: true,
         default_api_base: env.API_BASE || DEFAULT_API_BASE,
         default_model: env.API_MODEL || DEFAULT_MODEL,
         purchase_url: '',

@@ -52,7 +52,7 @@ export default function MainLayout({ children }: MainLayoutProps) {
   const navigate = useNavigate()
   const { pathname } = useLocation()
   const isMobile = useIsMobile()
-  const { isDark, themePreset, setThemePreset, settings, setJwt, customOpenAISettings, sitePassword } =
+  const { isDark, themePreset, setThemePreset, settings, setJwt, customOpenAISettings, inviteCode } =
     useGlobalState()
   const { locale, setLocale, t, categoryLabel, themeMeta, divinationMeta } = useI18n()
 
@@ -235,7 +235,7 @@ export default function MainLayout({ children }: MainLayoutProps) {
           label: '自定义 API',
           tone: 'text-emerald-700 dark:text-emerald-400 bg-emerald-500/10 border-emerald-500/25',
         }
-      : sitePassword
+      : inviteCode
         ? {
             label: `服务端 DeepSeek · ${formatRateLimit(settings.rate_limit)}`,
             tone: 'text-emerald-700 dark:text-emerald-400 bg-emerald-500/10 border-emerald-500/25',

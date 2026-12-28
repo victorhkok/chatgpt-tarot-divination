@@ -34,7 +34,7 @@ interface Settings {
   default_api_base?: string
   default_model?: string
   server_api_enabled?: boolean
-  site_password_required?: boolean
+  require_invite_code?: boolean
   purchase_url?: string
 }
 
@@ -44,7 +44,7 @@ interface GlobalState {
   readingStyle: ReadingStyle
   locale: AppLocale
   jwt: string
-  sitePassword: string
+  inviteCode: string
   settings: Settings
   customOpenAISettings: CustomOpenAISettings
   toggleDark: () => void
@@ -52,7 +52,7 @@ interface GlobalState {
   setReadingStyle: (style: ReadingStyle) => void
   setLocale: (locale: AppLocale) => void
   setJwt: (jwt: string) => void
-  setSitePassword: (password: string) => void
+  setInviteCode: (code: string) => void
   setSettings: (settings: Partial<Settings>) => void
   setCustomOpenAISettings: (settings: Partial<CustomOpenAISettings>) => void
 }
@@ -65,7 +65,7 @@ export const useGlobalState = create<GlobalState>()(
       readingStyle: 'classic',
       locale: 'zh-CN',
       jwt: '',
-      sitePassword: '',
+      inviteCode: '',
       settings: { fetched: false, error: null },
       customOpenAISettings: {
         enable: false,
@@ -96,7 +96,7 @@ export const useGlobalState = create<GlobalState>()(
       setReadingStyle: (readingStyle) => set({ readingStyle }),
       setLocale: (locale) => set({ locale }),
       setJwt: (jwt) => set({ jwt }),
-      setSitePassword: (sitePassword) => set({ sitePassword }),
+      setInviteCode: (inviteCode) => set({ inviteCode }),
       setSettings: (settings) =>
         set((state) => ({ settings: { ...state.settings, ...settings } })),
       setCustomOpenAISettings: (settings) =>
@@ -130,9 +130,13 @@ export const useGlobalState = create<GlobalState>()(
           persisted.locale === 'en'
             ? persisted.locale
             : 'zh-CN'
+        const { sitePassword: legacyCode, ...restPersisted } = persisted as Partial<GlobalState> & {
+          sitePassword?: string
+        }
         return {
           ...currentState,
-          ...persisted,
+          ...restPersisted,
+          inviteCode: restPersisted.inviteCode || legacyCode || '',
           themePreset: resolvedPreset,
           isDark: isDarkThemePreset(resolvedPreset),
           readingStyle: resolvedReadingStyle,

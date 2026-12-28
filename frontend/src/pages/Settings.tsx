@@ -12,7 +12,7 @@ import { Save, Settings as SettingsIcon, ExternalLink, CheckCircle2, BookOpen, A
 import { GithubIcon } from '@/components/GithubIcon'
 
 export default function SettingsPage() {
-  const { customOpenAISettings, setCustomOpenAISettings, settings, sitePassword, setSitePassword } = useGlobalState()
+  const { customOpenAISettings, setCustomOpenAISettings, settings, inviteCode, setInviteCode } = useGlobalState()
 
   const [tempSettings, setTempSettings] = useState({
     enable: false,
@@ -24,7 +24,7 @@ export default function SettingsPage() {
     reasoningEffort: '',
   })
 
-  const [tempSitePassword, setTempSitePassword] = useState('')
+  const [tempInviteCode, setTempInviteCode] = useState('')
   const [loading, setLoading] = useState(false)
   const [saved, setSaved] = useState(false)
 
@@ -41,8 +41,8 @@ export default function SettingsPage() {
   }, [customOpenAISettings, settings])
 
   useEffect(() => {
-    setTempSitePassword(sitePassword || '')
-  }, [sitePassword])
+    setTempInviteCode(inviteCode || '')
+  }, [inviteCode])
 
   const goToPurchase = () => {
     if (settings.purchase_url) {
@@ -55,7 +55,7 @@ export default function SettingsPage() {
     setSaved(false)
     try {
       setCustomOpenAISettings(tempSettings)
-      setSitePassword(tempSitePassword.trim())
+      setInviteCode(tempInviteCode.trim())
       setSaved(true)
       setTimeout(() => setSaved(false), 3000)
     } finally {
@@ -68,30 +68,30 @@ export default function SettingsPage() {
   return (
     <DivinationCardHeader
       title="API 设置"
-      description="填自己的 Key 直接用；不填则用服务端预置 DeepSeek（需站点访问密码）"
+      description="填自己的 Key 直接用；不填则用服务端预置 DeepSeek（需内测邀请码）"
       icon={SettingsIcon}
     >
       <div className="w-full max-w-3xl mx-auto">
         <div className="space-y-4 md:space-y-6">
           <div className="space-y-2 md:space-y-3 p-3 md:p-4 rounded-lg border bg-muted/50">
-            <Label htmlFor="site-password" className="text-sm md:text-base font-medium">站点访问密码</Label>
+            <Label htmlFor="invite-code" className="text-sm md:text-base font-medium">内测邀请码</Label>
             <Input
-              id="site-password"
+              id="invite-code"
               type="password"
-              value={tempSitePassword}
-              onChange={(e) => setTempSitePassword(e.target.value)}
-              placeholder="使用服务端预置 DeepSeek 时填写"
+              value={tempInviteCode}
+              onChange={(e) => setTempInviteCode(e.target.value)}
+              placeholder="站长发给你的专属邀请码"
               className="h-11"
             />
             <p className="text-xs md:text-sm text-muted-foreground">
-              不填自己的 API Key 时，凭此密码使用服务端预置的 DeepSeek（限流 30 次/小时）；填了自己的 Key 可留空。密码只保存在本机浏览器。
+              不填自己的 API Key 时必填：凭邀请码使用服务端预置的 DeepSeek，每人一个码、按码计每日次数，不要外传。填了自己的 Key 可留空。邀请码只保存在本机浏览器。
             </p>
           </div>
 
           <div className="flex items-center justify-between p-3 md:p-4 rounded-lg border bg-muted/50">
             <div className="space-y-0.5">
               <Label htmlFor="enable-custom" className="text-sm md:text-base font-medium">启用自定义 API</Label>
-              <p className="text-xs md:text-sm text-muted-foreground">开启并填写自己的 Key 后直接使用，不需要站点访问密码</p>
+              <p className="text-xs md:text-sm text-muted-foreground">开启并填写自己的 Key 后直接使用，不需要邀请码</p>
             </div>
             <Switch
               id="enable-custom"

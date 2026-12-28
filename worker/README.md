@@ -6,13 +6,15 @@
 两种调用模式：
 
 - **服务端预置 DeepSeek（默认）**：请求不带 `x-api-key` 时走站长预置的
-  DeepSeek Key，必须带请求头 `x-site-password` 且等于机密 `SITE_PASSWORD`，
-  否则 401；密码对但机密 `API_KEY` 未配置返回 503。限流 30 次/小时/IP。
+  DeepSeek Key，必须带请求头 `x-site-password` 填内测邀请码，且该码存在于
+  机密 `USER_CODES` 中，否则 401「邀请码无效」；码对但机密 `API_KEY` 未配置
+  返回 503。按码计每日次数（`dailyLimit`，缺省 30/天，北京时间零点重置），
+  计数键只用邀请码的 SHA-256 摘要，不落明文。
   默认 `API_BASE=https://api.deepseek.com`、`API_MODEL=deepseek-v4-flash`、
   `API_STYLE=chat`，均可被同名 env 变量覆盖（chat completions 最终拼为
   `https://api.deepseek.com/v1/chat/completions`，不会双 `/v1`）。
 - **BYOK**：请求带 `x-api-key`（用户自己的 Key）时按原逻辑走，不需要访问
-  密码；`x-api-url`、`x-api-model`、`x-api-style`（chat|responses|messages）、
+  邀请码；`x-api-url`、`x-api-model`、`x-api-style`（chat|responses|messages）、
   `x-api-temperature`、`x-api-reasoning-effort` 均可自定义。限流 60 次/小时/IP。
 
 响应 SSE，`data:` 为 JSON 字符串增量，错误事件 `event: FatalError`。
@@ -22,7 +24,15 @@
 ## 机密配置（站长在 Cloudflare 后台填，勿写进仓库）
 
 Workers & Pages → `tarot` → 设置 → 变量和机密，添加两个机密：
-`API_KEY`（DeepSeek 平台创建的 Key）、`SITE_PASSWORD`（自定站点访问密码）。
+`API_KEY`（DeepSeek 平台创建的 Key）和 `USER_CODES`（每人一个邀请码的
+JSON，键为邀请码、值为姓名与每日上限，家人可设更高额度），例如：
+
+```json
+{"family-example-code":{"name":"家人","dailyLimit":200},"beta01-example-code":{"name":"内测01","dailyLimit":30}}
+```
+
+邀请码自己编、每人一个、分别发给对应的人，在站点设置页「内测邀请码」填写。
+增删用户或改额度：改这个机密的值保存即可，无需重新部署。
 通过 API 上传新版 Worker 时 metadata 必须带
 `keep_bindings: ["secret_text", "plain_text"]`，否则会清掉已填机密。
 
