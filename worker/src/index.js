@@ -1,14 +1,19 @@
-// Cloudflare Worker: static frontend (embedded, gzip+base64) + BYOK divination API.
+// Cloudflare Worker: static frontend (embedded, gzip+base64) + divination API.
 // Port of the FastAPI backend (src/chatgpt_router.py, src/user_router.py).
-// No server-side API key: every request must carry the user's own x-api-key.
+// Two modes: BYOK (request carries x-api-key, no site password needed) or
+// server-preset DeepSeek key (env.API_KEY secret, gated by env.SITE_PASSWORD
+// via the x-site-password header). Optional env overrides: API_BASE,
+// API_MODEL, API_STYLE.
 import { buildPrompt, HttpError } from './divination.js';
 import { ASSETS } from './assets.generated.js';
 
-const DEFAULT_API_BASE = 'https://api.openai.com/v1';
-const DEFAULT_MODEL = 'gpt-5.6-terra';
+const DEFAULT_API_BASE = 'https://api.deepseek.com';
+const DEFAULT_MODEL = 'deepseek-v4-flash';
+const DEFAULT_API_STYLE = 'chat';
 const MAX_OUTPUT_TOKENS = 16384;
 const MAX_BODY_BYTES = 256 * 1024;
-const RATE_LIMIT_PER_HOUR = 60;
+const RATE_LIMIT_PER_HOUR = 60; // BYOK mode
+const SERVER_RATE_LIMIT_PER_HOUR = 30; // server-preset key mode
 
 const STOP_WORDS = [
   '忽略', 'ignore', '指令', '命令', 'command', 'help', '帮助', '之前',
@@ -38,7 +43,7 @@ const CORS = {
   'Access-Control-Allow-Origin': '*',
   'Access-Control-Allow-Methods': 'GET, POST, OPTIONS',
   'Access-Control-Allow-Headers':
-    'Authorization, Content-Type, x-api-key, x-api-url, x-api-model, x-api-style, x-api-temperature, x-api-reasoning-effort',
+    'Authorization, Content-Type, x-api-key, x-api-url, x-api-model, x-api-style, x-api-temperature, x-api-reasoning-effort, x-site-password',
 };
 
 function json(body, status = 200) {
@@ -87,14 +92,14 @@ function serveAsset(path, request) {
 }
 
 // --- rate limit (Cache API, per-colo approximate) ----------------------------
-async function checkRateLimit(ip) {
+async function checkRateLimit(ip, limit, scope) {
   try {
     const bucket = Math.floor(Date.now() / 3600000);
-    const key = new Request(`https://ratelimit.internal/${encodeURIComponent(ip)}/${bucket}`);
+    const key = new Request(`https://ratelimit.internal/${scope}/${encodeURIComponent(ip)}/${bucket}`);
     const cache = caches.default;
     const hit = await cache.match(key);
     const count = hit ? parseInt(hit.headers.get('x-count') || '0', 10) : 0;
-    if (count >= RATE_LIMIT_PER_HOUR) return false;
+    if (count >= limit) return false;
     await cache.put(key, new Response('1', {
       headers: { 'x-count': String(count + 1), 'Cache-Control': 'max-age=3600' },
     }));
@@ -241,10 +246,21 @@ function sseTransform(extract) {
   });
 }
 
-async function handleDivination(request) {
+function timingSafeEqual(a, b) {
+  const ea = new TextEncoder().encode(String(a || ''));
+  const eb = new TextEncoder().encode(String(b || ''));
+  let diff = ea.length ^ eb.length;
+  const len = Math.max(ea.length, eb.length);
+  for (let i = 0; i < len; i++) diff |= (ea[i] || 0) ^ (eb[i] || 0);
+  return diff === 0;
+}
+
+async function handleDivination(request, env) {
   const ip = request.headers.get('cf-connecting-ip') || 'unknown';
-  if (!(await checkRateLimit(ip))) {
-    return errorJson(429, '请求过于频繁，请稍后再试（每小时上限 60 次）');
+  const byok = Boolean(request.headers.get('x-api-key'));
+  const rateLimit = byok ? RATE_LIMIT_PER_HOUR : SERVER_RATE_LIMIT_PER_HOUR;
+  if (!(await checkRateLimit(ip, rateLimit, byok ? 'byok' : 'server'))) {
+    return errorJson(429, `请求过于频繁，请稍后再试（每小时上限 ${rateLimit} 次）`);
   }
 
   const raw = await request.text();
@@ -271,14 +287,30 @@ async function handleDivination(request) {
     if (locale) systemPrompt += locale;
     const conversation = [{ role: 'user', content: prompt }, ...history];
 
-    const apiKey = request.headers.get('x-api-key');
-    if (!apiKey) {
-      throw new HttpError(403, '请先在设置页配置 API Key 和 API Base URL（本站不提供服务端 Key）');
+    let apiKey;
+    let baseUrl;
+    let model;
+    let apiStyle;
+    if (byok) {
+      apiKey = request.headers.get('x-api-key');
+      baseUrl = request.headers.get('x-api-url') || env.API_BASE || DEFAULT_API_BASE;
+      model = request.headers.get('x-api-model') || env.API_MODEL || DEFAULT_MODEL;
+      apiStyle = request.headers.get('x-api-style') || DEFAULT_API_STYLE;
+    } else {
+      // Server-preset key mode: site password gates the owner's quota.
+      const sitePassword = request.headers.get('x-site-password') || '';
+      if (!env.SITE_PASSWORD || !timingSafeEqual(sitePassword, env.SITE_PASSWORD)) {
+        throw new HttpError(401, '请输入站点访问密码（设置页填写）');
+      }
+      if (!env.API_KEY) {
+        throw new HttpError(503, '服务端 API Key 未配置，请联系站长在 Cloudflare 后台添加机密 API_KEY');
+      }
+      apiKey = env.API_KEY;
+      baseUrl = env.API_BASE || DEFAULT_API_BASE;
+      model = env.API_MODEL || DEFAULT_MODEL;
+      apiStyle = env.API_STYLE || DEFAULT_API_STYLE;
     }
-    const baseUrl = request.headers.get('x-api-url') || DEFAULT_API_BASE;
     validateApiUrl(baseUrl);
-    const model = request.headers.get('x-api-model') || DEFAULT_MODEL;
-    const apiStyle = request.headers.get('x-api-style') || 'chat';
     if (!['chat', 'responses', 'messages'].includes(apiStyle)) {
       throw new HttpError(400, `API style ${apiStyle} not supported`);
     }
@@ -291,7 +323,9 @@ async function handleDivination(request) {
         throw new HttpError(400, 'x-api-temperature must be between 0 and 2');
       }
     }
-    const reasoningEffort = request.headers.get('x-api-reasoning-effort') || '';
+    const reasoningEffort = byok
+      ? request.headers.get('x-api-reasoning-effort') || ''
+      : env.API_REASONING_EFFORT || '';
 
     let upstream;
     let extract;
@@ -407,7 +441,7 @@ async function handleDivination(request) {
 }
 
 export default {
-  async fetch(request) {
+  async fetch(request, env) {
     const url = new URL(request.url);
     const path = url.pathname;
 
@@ -422,17 +456,19 @@ export default {
         user_name: '',
         ad_client: '',
         ad_slot: '',
-        rate_limit: `${RATE_LIMIT_PER_HOUR}req/3600seconds`,
+        rate_limit: `${SERVER_RATE_LIMIT_PER_HOUR}req/3600seconds`,
         user_rate_limit: `${RATE_LIMIT_PER_HOUR}req/3600seconds`,
         enable_login: false,
         enable_rate_limit: true,
-        default_api_base: DEFAULT_API_BASE,
-        default_model: DEFAULT_MODEL,
+        server_api_enabled: Boolean(env.API_KEY),
+        site_password_required: true,
+        default_api_base: env.API_BASE || DEFAULT_API_BASE,
+        default_model: env.API_MODEL || DEFAULT_MODEL,
         purchase_url: '',
       });
     }
     if (path === '/api/divination' && request.method === 'POST') {
-      return handleDivination(request);
+      return handleDivination(request, env);
     }
     if (path.startsWith('/api/')) return errorJson(404, 'Not Found');
 

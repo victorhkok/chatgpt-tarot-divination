@@ -33,6 +33,8 @@ interface Settings {
   ad_slot?: string
   default_api_base?: string
   default_model?: string
+  server_api_enabled?: boolean
+  site_password_required?: boolean
   purchase_url?: string
 }
 
@@ -42,6 +44,7 @@ interface GlobalState {
   readingStyle: ReadingStyle
   locale: AppLocale
   jwt: string
+  sitePassword: string
   settings: Settings
   customOpenAISettings: CustomOpenAISettings
   toggleDark: () => void
@@ -49,6 +52,7 @@ interface GlobalState {
   setReadingStyle: (style: ReadingStyle) => void
   setLocale: (locale: AppLocale) => void
   setJwt: (jwt: string) => void
+  setSitePassword: (password: string) => void
   setSettings: (settings: Partial<Settings>) => void
   setCustomOpenAISettings: (settings: Partial<CustomOpenAISettings>) => void
 }
@@ -61,6 +65,7 @@ export const useGlobalState = create<GlobalState>()(
       readingStyle: 'classic',
       locale: 'zh-CN',
       jwt: '',
+      sitePassword: '',
       settings: { fetched: false, error: null },
       customOpenAISettings: {
         enable: false,
@@ -91,6 +96,7 @@ export const useGlobalState = create<GlobalState>()(
       setReadingStyle: (readingStyle) => set({ readingStyle }),
       setLocale: (locale) => set({ locale }),
       setJwt: (jwt) => set({ jwt }),
+      setSitePassword: (sitePassword) => set({ sitePassword }),
       setSettings: (settings) =>
         set((state) => ({ settings: { ...state.settings, ...settings } })),
       setCustomOpenAISettings: (settings) =>

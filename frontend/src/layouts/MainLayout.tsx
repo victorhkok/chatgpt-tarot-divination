@@ -52,7 +52,7 @@ export default function MainLayout({ children }: MainLayoutProps) {
   const navigate = useNavigate()
   const { pathname } = useLocation()
   const isMobile = useIsMobile()
-  const { isDark, themePreset, setThemePreset, settings, setJwt, customOpenAISettings } =
+  const { isDark, themePreset, setThemePreset, settings, setJwt, customOpenAISettings, sitePassword } =
     useGlobalState()
   const { locale, setLocale, t, categoryLabel, themeMeta, divinationMeta } = useI18n()
 
@@ -235,12 +235,17 @@ export default function MainLayout({ children }: MainLayoutProps) {
           label: '自定义 API',
           tone: 'text-emerald-700 dark:text-emerald-400 bg-emerald-500/10 border-emerald-500/25',
         }
-      : settings.enable_rate_limit
+      : sitePassword
         ? {
-            label: `${settings.user_name ? '已登录' : '游客'} · ${formatRateLimit(quota)}`,
-            tone: 'text-amber-700 dark:text-amber-400 bg-amber-500/10 border-amber-500/25',
+            label: `服务端 DeepSeek · ${formatRateLimit(settings.rate_limit)}`,
+            tone: 'text-emerald-700 dark:text-emerald-400 bg-emerald-500/10 border-emerald-500/25',
           }
-        : null
+        : settings.enable_rate_limit
+          ? {
+              label: `${settings.user_name ? '已登录' : '游客'} · ${formatRateLimit(quota)}`,
+              tone: 'text-amber-700 dark:text-amber-400 bg-amber-500/10 border-amber-500/25',
+            }
+          : null
 
   // 移动端顶栏标题推导
   const currentDivinationKey = pathname.startsWith('/divination/')

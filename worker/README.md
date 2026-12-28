@@ -1,14 +1,30 @@
 # Cloudflare Workers 版
 
-单模块 Worker：内嵌 `frontend/dist` 静态资源（gzip+base64）+ BYOK 占卜 API，
-是 FastAPI 后端（`src/`）的 TypeScript/JS 移植，接口契约保持一致：
+单模块 Worker：内嵌 `frontend/dist` 静态资源（gzip+base64）+ 占卜 API，
+是 FastAPI 后端（`src/`）的 TypeScript/JS 移植，接口契约保持一致。
 
-- `POST /api/divination` — 请求头 `x-api-key`（必填，用户自己的 Key）、
-  `x-api-url`、`x-api-model`、`x-api-style`（chat|responses|messages）、
-  `x-api-temperature`、`x-api-reasoning-effort`；响应 SSE，`data:` 为 JSON 字符串增量，
-  错误事件 `event: FatalError`。无服务端 Key，没填 Key 返回 403 提示去设置页配置。
-- `GET /api/v1/settings` — 前端启动配置（登录关闭，限流 60 次/小时/IP，Cache API 近似计数）。
-- `GET /health` — `ok`。
+两种调用模式：
+
+- **服务端预置 DeepSeek（默认）**：请求不带 `x-api-key` 时走站长预置的
+  DeepSeek Key，必须带请求头 `x-site-password` 且等于机密 `SITE_PASSWORD`，
+  否则 401；密码对但机密 `API_KEY` 未配置返回 503。限流 30 次/小时/IP。
+  默认 `API_BASE=https://api.deepseek.com`、`API_MODEL=deepseek-v4-flash`、
+  `API_STYLE=chat`，均可被同名 env 变量覆盖（chat completions 最终拼为
+  `https://api.deepseek.com/v1/chat/completions`，不会双 `/v1`）。
+- **BYOK**：请求带 `x-api-key`（用户自己的 Key）时按原逻辑走，不需要访问
+  密码；`x-api-url`、`x-api-model`、`x-api-style`（chat|responses|messages）、
+  `x-api-temperature`、`x-api-reasoning-effort` 均可自定义。限流 60 次/小时/IP。
+
+响应 SSE，`data:` 为 JSON 字符串增量，错误事件 `event: FatalError`。
+`GET /api/v1/settings` 返回前端启动配置（默认 DeepSeek 地址/模型、限流、
+`server_api_enabled`）；`GET /health` 返回 `ok`。
+
+## 机密配置（站长在 Cloudflare 后台填，勿写进仓库）
+
+Workers & Pages → `tarot` → 设置 → 变量和机密，添加两个机密：
+`API_KEY`（DeepSeek 平台创建的 Key）、`SITE_PASSWORD`（自定站点访问密码）。
+通过 API 上传新版 Worker 时 metadata 必须带
+`keep_bindings: ["secret_text", "plain_text"]`，否则会清掉已填机密。
 
 26 种占卜的 system prompt 由 `scripts/gen-prompts.py` 从 `src/divination/*.py`
 用 AST 提取生成 `src/prompts.js`；user prompt 拼装在 `src/divination.js` 逐类型对照原
@@ -19,6 +35,7 @@
 ```bash
 cd frontend && pnpm install && VITE_SITE_URL=https://tarot.victorhkok.cn pnpm build
 cd .. && python3 worker/scripts/gen-prompts.py && node worker/scripts/build.mjs
-# 产物 worker/dist/worker.js，用 wrangler deploy 或 Cloudflare API 上传，
+# 产物 worker/dist/worker.js，用 wrangler deploy 或 Cloudflare API 上传
+# （metadata 带 keep_bindings 保留机密），
 # 再给 tarot.victorhkok.cn/* 加 Worker 路由 + 代理 AAAA 占位记录（100::）
 ```

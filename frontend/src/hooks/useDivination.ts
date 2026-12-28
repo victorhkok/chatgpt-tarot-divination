@@ -25,7 +25,7 @@ export function canFollowUpHistoryItem(item: DivinationHistoryItem | null): bool
 }
 
 export function useDivination(promptType: string) {
-  const { jwt, customOpenAISettings, readingStyle, locale } = useGlobalState()
+  const { jwt, customOpenAISettings, sitePassword, readingStyle, locale } = useGlobalState()
   const [result, setResult] = useState('')
   const [error, setError] = useState<string | null>(null)
   const [loading, setLoading] = useState(false)
@@ -101,7 +101,11 @@ export function useDivination(promptType: string) {
       'Content-Type': 'application/json',
     }
 
-    if (customOpenAISettings.enable) {
+    if (sitePassword) {
+      headers['x-site-password'] = sitePassword
+    }
+
+    if (customOpenAISettings.enable && customOpenAISettings.apiKey) {
       const apiStyle = customOpenAISettings.apiStyle || 'chat'
       headers['x-api-key'] = customOpenAISettings.apiKey
       headers['x-api-url'] = customOpenAISettings.baseUrl
@@ -115,7 +119,7 @@ export function useDivination(promptType: string) {
       return headers
     }
 
-    if (IS_TAURI) {
+    if (IS_TAURI && !sitePassword) {
       setError('请在设置中配置 API 地址与 API 密钥')
       setResultLoading(false)
       setLoading(false)
@@ -124,7 +128,7 @@ export function useDivination(promptType: string) {
     }
 
     return headers
-  }, [jwt, customOpenAISettings])
+  }, [jwt, customOpenAISettings, sitePassword])
 
   const streamRequest = useCallback(
     async (
